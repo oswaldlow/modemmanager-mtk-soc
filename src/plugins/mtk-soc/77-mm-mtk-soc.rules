@@ -1,7 +1,8 @@
 # MediaTek SoC CCCI AT port and direct-IP data ports belong to one modem.
 ACTION!="add|change|move|bind", GOTO="mm_mtk_soc_end"
 
-SUBSYSTEM=="tty", KERNEL=="ttyCCCI0", DRIVERS=="ccci_tty", GOTO="mm_mtk_soc_process"
+# qqcandy registers the AT tty as ccci_tty, yuechu as ccci_at_tty.
+SUBSYSTEM=="tty", KERNEL=="ttyCCCI0", DRIVERS=="ccci_tty|ccci_at_tty", GOTO="mm_mtk_soc_process"
 SUBSYSTEM=="net", KERNEL=="ccmni[0-9]*", GOTO="mm_mtk_soc_process"
 GOTO="mm_mtk_soc_end"
 
