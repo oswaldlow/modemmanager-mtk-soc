@@ -20,6 +20,11 @@
 #include <poll.h>
 #include <string.h>
 #include <unistd.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
 #include <glib-unix.h>
 
 #include "ModemManager.h"
@@ -38,6 +43,7 @@
 #define MIPC_TXID_CALL_LIST    4
 #define MIPC_TXID_DATA_ACT_RETRY 5
 #define MIPC_TXID_CALL_INFO    6
+#define MIPC_TXID_CALL_CHECK   7
 #define MIPC_TXID_REGIND       16
 #define MIPC_TEST_TIMEOUT_MS   3000
 #define MIPC_OPEN_TIMEOUT_MS   3000
@@ -50,11 +56,24 @@
 #define MIPC_IND_DATA_LOG_BYTES 512
 #define MIPC_TXID_REGSPI       0x70
 #define MIPC_TXID_CLOSE        0x72
+/* DATA_GET_CALL on a call the MD has released returns this result. */
+#define MIPC_CALL_CHECK_TIMEOUT_MS 2000
+/* Check the data call every other connection monitor tick (5 s each). */
+#define MIPC_CALL_CHECK_TICKS  2
+/* IPv6 prefix discovery, see mtk_soc_discover_prefix(). */
+#define RA_SETTLE_MS           700
+#define RA_FIRST_MS            1000
+#define RA_QUIET_MS            300
+#define RA_ROUNDS              3
 
 struct _MMBroadbandBearerMtkSocPrivate {
     /* Kept open while the data call is up, so disconnect can send DATA_DEACT. */
     gint        fd;
     guint8      slot;
+    /* MIPC id of the data call, for the connection monitor. */
+    guint8      call_id;
+    guint32     interface_id;
+    guint       monitor_ticks;
     GMutex      mutex;
     /* Poll callbacks drain INDs on the baseline path. The optional SPI service
      * also uses fd readiness because the modem's allocation deadline is 5s.
@@ -648,7 +667,215 @@ typedef struct {
     guint8              slot;
     MMMtkMipcDataActCnf cnf;
     GByteArray         *pending;
+    /* Prefix and router of the Router Advertisement answering our own
+     * solicitation, when the MD only reported a link-local address. */
+    gboolean            has_ra;
+    guint8              ra_prefix[16];
+    guint8              ra_router[16];
 } MtkSocConnectResult;
+
+/*****************************************************************************/
+/* IPv6 prefix discovery                                                      */
+
+static gboolean
+ipv6_is_link_local (const guint8 *address)
+{
+    return address[0] == 0xfe && (address[1] & 0xc0) == 0x80;
+}
+
+static guint16
+icmp6_checksum (const guint8 *src,
+                const guint8 *dst,
+                const guint8 *icmp,
+                gsize         len)
+{
+    guint32 sum = 0;
+    gsize   i;
+
+    for (i = 0; i < 16; i += 2)
+        sum += ((guint32) src[i] << 8 | src[i + 1]) + ((guint32) dst[i] << 8 | dst[i + 1]);
+    sum += (guint32) len + IPPROTO_ICMPV6;
+    for (i = 0; i + 1 < len; i += 2)
+        sum += (guint32) icmp[i] << 8 | icmp[i + 1];
+    if (len & 1)
+        sum += (guint32) icmp[len - 1] << 8;
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    return (guint16) ~sum;
+}
+
+/* TRUE when pkt is a Router Advertisement from a link-local router carrying
+ * an autonomous /64 prefix that is still valid. */
+static gboolean
+ra_parse (const guint8 *pkt,
+          gsize         len,
+          guint8       *prefix,
+          guint8       *router)
+{
+    gsize off;
+
+    /* IPv6 header (no extension headers) + RA header. */
+    if (len < 40 + 16 || (pkt[0] >> 4) != 6 || pkt[6] != IPPROTO_ICMPV6 || pkt[7] != 255)
+        return FALSE;
+    if (pkt[40] != 134 || pkt[41] != 0 || !ipv6_is_link_local (pkt + 8))
+        return FALSE;
+
+    for (off = 40 + 16; off + 2 <= len; off += (gsize) pkt[off + 1] * 8) {
+        const guint8 *opt = pkt + off;
+
+        if (opt[1] == 0 || off + (gsize) opt[1] * 8 > len)
+            return FALSE;
+        /* Prefix Information: length 64, autonomous flag, valid lifetime != 0. */
+        if (opt[0] == 3 && opt[1] == 4 && opt[2] == 64 && (opt[3] & 0x40) &&
+            (opt[4] | opt[5] | opt[6] | opt[7])) {
+            memcpy (prefix, opt + 16, 16);
+            memset (prefix + 8, 0, 8);
+            memcpy (router, pkt + 8, 16);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static gboolean
+link_set (const gchar *ifname,
+          gboolean     up)
+{
+    struct ifreq ifr;
+    gboolean     ok = FALSE;
+    gint         s;
+
+    s = socket (AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0)
+        return FALSE;
+    memset (&ifr, 0, sizeof (ifr));
+    g_strlcpy (ifr.ifr_name, ifname, sizeof (ifr.ifr_name));
+    if (ioctl (s, SIOCGIFFLAGS, &ifr) == 0) {
+        if (!(ifr.ifr_flags & IFF_UP) == !up)
+            ok = TRUE;
+        else {
+            ifr.ifr_flags ^= IFF_UP;
+            ok = ioctl (s, SIOCSIFFLAGS, &ifr) == 0;
+        }
+    }
+    close (s);
+    return ok;
+}
+
+/* Read packets for up to first_ms waiting for a Router Advertisement, then
+ * until quiet_ms pass without another one. The last one read wins. */
+static gboolean
+ra_collect (gint    s,
+            guint   first_ms,
+            guint   quiet_ms,
+            guint8 *prefix,
+            guint8 *router)
+{
+    gboolean found = FALSE;
+    gint64   deadline;
+
+    deadline = g_get_monotonic_time () + (gint64) first_ms * 1000;
+    for (;;) {
+        struct pollfd pfd = { .fd = s, .events = POLLIN };
+        guint8        pkt[1500];
+        gint64        now = g_get_monotonic_time ();
+        gssize        n;
+
+        if (now >= deadline)
+            return found;
+        if (poll (&pfd, 1, (gint) ((deadline - now + 999) / 1000)) < 0) {
+            if (errno == EINTR)
+                continue;
+            return found;
+        }
+        if (!(pfd.revents & POLLIN))
+            continue;
+        n = recv (s, pkt, sizeof (pkt), MSG_DONTWAIT);
+        if (n <= 0)
+            continue;
+        if (ra_parse (pkt, (gsize) n, prefix, router)) {
+            found = TRUE;
+            deadline = g_get_monotonic_time () + (gint64) quiet_ms * 1000;
+        }
+    }
+}
+
+/* The MD of some networks reports only a link-local IPv6 address in
+ * DATA_ACT_CALL_CNF (fe80::1, CelcomDigi) and leaves the prefix to Router
+ * Advertisements; others report the global address itself (Maxis).
+ *
+ * The advertisements cannot be left to the host's SLAAC. When the ccmni link
+ * comes up the MD first delivers the advertisements of data calls it has
+ * already released, with an infinite lifetime, and only then the current one
+ * (seen after every re-attach: up to four prefixes on the interface, one of
+ * them routed). A solicitation sent once that burst is over is answered within
+ * a few ms with the prefix of the current call alone.
+ *
+ * So: bring the link up, let the burst pass, solicit, and take the prefix of
+ * the last advertisement. The solicitation is sent from the unspecified
+ * address over a packet socket, which needs no address on the interface. */
+static gboolean
+mtk_soc_discover_prefix (const gchar  *ifname,
+                         guint8       *prefix,
+                         guint8       *router,
+                         const gchar **failure)
+{
+    static const guint8 all_routers[16] = { 0xff, 0x02, [15] = 0x02 };
+    struct sockaddr_ll  sll;
+    guint8              rs[40 + 8];
+    guint8              scratch[16];
+    gboolean            found = FALSE;
+    guint               round;
+    guint16             csum;
+    gint                s;
+
+    memset (&sll, 0, sizeof (sll));
+    sll.sll_family = AF_PACKET;
+    sll.sll_protocol = g_htons (ETH_P_IPV6);
+    sll.sll_ifindex = (gint) if_nametoindex (ifname);
+    *failure = "no such interface";
+    if (sll.sll_ifindex == 0)
+        return FALSE;
+
+    s = socket (AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, g_htons (ETH_P_IPV6));
+    if (s < 0 || bind (s, (struct sockaddr *) &sll, sizeof (sll)) < 0 || !link_set (ifname, TRUE)) {
+        *failure = g_strerror (errno);
+        if (s >= 0)
+            close (s);
+        return FALSE;
+    }
+
+    /* Router Solicitation, :: -> ff02::2, hop limit 255, no options. */
+    memset (rs, 0, sizeof (rs));
+    rs[0] = 0x60;
+    rs[5] = 8;
+    rs[6] = IPPROTO_ICMPV6;
+    rs[7] = 255;
+    memcpy (rs + 24, all_routers, 16);
+    rs[40] = 133;
+    csum = icmp6_checksum (rs + 8, rs + 24, rs + 40, 8);
+    rs[42] = (guint8) (csum >> 8);
+    rs[43] = (guint8) csum;
+
+    /* Let the advertisements of released calls go by. */
+    ra_collect (s, RA_SETTLE_MS, RA_SETTLE_MS, scratch, scratch);
+
+    *failure = "no answer to the router solicitation";
+    for (round = 0; round < RA_ROUNDS && !found; round++) {
+        /* Whoever handled the previous call on this ccmni may still be taking
+         * the link down; put it back up and try again. */
+        if (sendto (s, rs, sizeof (rs), 0, (struct sockaddr *) &sll, sizeof (sll)) < 0) {
+            *failure = g_strerror (errno);
+            g_usleep (RA_QUIET_MS * 1000);
+            link_set (ifname, TRUE);
+            continue;
+        }
+        found = ra_collect (s, RA_FIRST_MS, RA_QUIET_MS, prefix, router);
+    }
+
+    close (s);
+    return found;
+}
 
 /* TRUE when cid carries the IMS PDN (APN "ims", reported by the MD as
  * "ims.MNC<mnc>.MCC<mcc>.GPRS"). Unknown cids count as not IMS. */
@@ -962,6 +1189,20 @@ connect_thread (GTask        *task,
                 result->cnf = cnf;
                 result->pending = g_steal_pointer (&buffer);
                 fd = -1; /* ownership moved to the result */
+                if (cnf.has_ipv6 && ipv6_is_link_local (cnf.ipv6)) {
+                    g_autofree gchar *ifname = NULL;
+                    const gchar      *failure = NULL;
+
+                    ifname = g_strdup_printf ("ccmni%u", cnf.interface_id);
+                    result->has_ra = mtk_soc_discover_prefix (ifname,
+                                                              result->ra_prefix,
+                                                              result->ra_router,
+                                                              &failure);
+                    if (!result->has_ra)
+                        mm_obj_warn (MM_BROADBAND_BEARER_MTK_SOC (source_object),
+                                     "no IPv6 prefix found on %s (%s), leaving IPv6 to SLAAC",
+                                     ifname, failure);
+                }
                 break;
             }
 
@@ -1101,9 +1342,10 @@ connect_3gpp_finish (MMBroadbandBearer *self,
     }
 
     address = ipv4_to_string (mtk->cnf.ipv4);
-    if (g_str_equal (address, "0.0.0.0")) {
+    address6 = mtk->cnf.has_ipv6 ? ipv6_to_string (mtk->cnf.ipv6) : NULL;
+    if (g_str_equal (address, "0.0.0.0") && !address6) {
         g_set_error_literal (error, MM_MTK_MIPC_ERROR, MM_MTK_MIPC_ERROR_INVALID,
-                             "MIPC DATA_ACT returned no IPv4 address");
+                             "MIPC DATA_ACT returned no IP address");
         goto out;
     }
 
@@ -1125,32 +1367,59 @@ connect_3gpp_finish (MMBroadbandBearer *self,
 
     mtu = mtk->cnf.mtu ? mtk->cnf.mtu : MIPC_DEFAULT_MTU;
 
-    ipv4 = mm_bearer_ip_config_new ();
-    mm_bearer_ip_config_set_method (ipv4, MM_BEARER_IP_METHOD_STATIC);
-    mm_bearer_ip_config_set_address (ipv4, address);
-    mm_bearer_ip_config_set_prefix (ipv4, mtk->cnf.ipv4_prefix);
-    gateway = ipv4_to_string (mtk->cnf.gateway);
-    if (!g_str_equal (gateway, "0.0.0.0"))
-        mm_bearer_ip_config_set_gateway (ipv4, gateway);
-    dns1 = ipv4_to_string (mtk->cnf.dns[0]);
-    dns2 = ipv4_to_string (mtk->cnf.dns[1]);
-    if (!g_str_equal (dns1, "0.0.0.0"))
-        dns[0] = dns1;
-    if (!g_str_equal (dns2, "0.0.0.0"))
-        dns[1] = dns2;
-    mm_bearer_ip_config_set_dns (ipv4, dns);
-    mm_bearer_ip_config_set_mtu (ipv4, mtu);
+    /* An IPv6-only call has no IPv4 half. */
+    if (!g_str_equal (address, "0.0.0.0")) {
+        ipv4 = mm_bearer_ip_config_new ();
+        mm_bearer_ip_config_set_method (ipv4, MM_BEARER_IP_METHOD_STATIC);
+        mm_bearer_ip_config_set_address (ipv4, address);
+        mm_bearer_ip_config_set_prefix (ipv4, mtk->cnf.ipv4_prefix);
+        gateway = ipv4_to_string (mtk->cnf.gateway);
+        if (!g_str_equal (gateway, "0.0.0.0"))
+            mm_bearer_ip_config_set_gateway (ipv4, gateway);
+        dns1 = ipv4_to_string (mtk->cnf.dns[0]);
+        dns2 = ipv4_to_string (mtk->cnf.dns[1]);
+        if (!g_str_equal (dns1, "0.0.0.0"))
+            dns[0] = dns1;
+        if (!g_str_equal (dns2, "0.0.0.0"))
+            dns[dns[0] ? 1 : 0] = dns2;
+        mm_bearer_ip_config_set_dns (ipv4, dns);
+        mm_bearer_ip_config_set_mtu (ipv4, mtu);
+    }
 
-    address6 = mtk->cnf.has_ipv6 ? ipv6_to_string (mtk->cnf.ipv6) : NULL;
     if (address6) {
-        /* The modem reports /128, but the PDN owns the whole /64 (TS 23.401
-         * 5.3.1.2.2) and the gateway sits inside it; /64 keeps it on-link. */
         ipv6 = mm_bearer_ip_config_new ();
-        mm_bearer_ip_config_set_method (ipv6, MM_BEARER_IP_METHOD_STATIC);
-        mm_bearer_ip_config_set_address (ipv6, address6);
-        mm_bearer_ip_config_set_prefix (ipv6, (mtk->cnf.ipv6_prefix && mtk->cnf.ipv6_prefix < 64) ?
-                                              mtk->cnf.ipv6_prefix : 64);
-        gateway6 = ipv6_to_string (mtk->cnf.ipv6_gateway);
+        if (!ipv6_is_link_local (mtk->cnf.ipv6)) {
+            /* A global address. The modem reports /128, but the PDN owns the
+             * whole /64 (TS 23.401 5.3.1.2.2) and the gateway sits inside it;
+             * /64 keeps it on-link. */
+            mm_bearer_ip_config_set_method (ipv6, MM_BEARER_IP_METHOD_STATIC);
+            mm_bearer_ip_config_set_address (ipv6, address6);
+            mm_bearer_ip_config_set_prefix (ipv6, (mtk->cnf.ipv6_prefix && mtk->cnf.ipv6_prefix < 64) ?
+                                                  mtk->cnf.ipv6_prefix : 64);
+            gateway6 = ipv6_to_string (mtk->cnf.ipv6_gateway);
+        } else if (mtk->has_ra) {
+            guint8 global[16];
+
+            /* Only the interface identifier came from the modem: join it to
+             * the prefix the network advertised for this call and report the
+             * result as static, so that the host does not run SLAAC over the
+             * stale advertisements described at mtk_soc_discover_prefix(). */
+            memcpy (global, mtk->ra_prefix, 8);
+            memcpy (global + 8, mtk->cnf.ipv6 + 8, 8);
+            g_free (address6);
+            address6 = ipv6_to_string (global);
+            mm_bearer_ip_config_set_method (ipv6, MM_BEARER_IP_METHOD_STATIC);
+            mm_bearer_ip_config_set_address (ipv6, address6);
+            mm_bearer_ip_config_set_prefix (ipv6, 64);
+            gateway6 = ipv6_to_string (mtk->ra_router);
+        } else {
+            /* No advertisement was seen: a link-local address with the DHCP
+             * method asks the host for SLAAC, as the MBIM bearer does. */
+            mm_bearer_ip_config_set_method (ipv6, MM_BEARER_IP_METHOD_DHCP);
+            mm_bearer_ip_config_set_address (ipv6, address6);
+            mm_bearer_ip_config_set_prefix (ipv6, 64);
+            gateway6 = ipv6_to_string (mtk->cnf.ipv6_gateway);
+        }
         if (gateway6)
             mm_bearer_ip_config_set_gateway (ipv6, gateway6);
         dns6_1 = ipv6_to_string (mtk->cnf.dns6[0]);
@@ -1170,15 +1439,18 @@ connect_3gpp_finish (MMBroadbandBearer *self,
     g_mutex_lock (&priv->mutex);
     priv->fd = mtk->fd;
     priv->slot = mtk->slot;
+    priv->call_id = mtk->cnf.call_id;
+    priv->interface_id = mtk->cnf.interface_id;
+    priv->monitor_ticks = 0;
     g_clear_pointer (&priv->ind_buffer, g_byte_array_unref);
     priv->ind_buffer = g_steal_pointer (&mtk->pending);
     g_mutex_unlock (&priv->mutex);
     mtk->fd = -1; /* ownership moved to the private data */
     mipc_spi_start (MM_BROADBAND_BEARER_MTK_SOC (self));
 
-    mm_obj_dbg (self, "connected %s (call id %u, prefix %u, mtu %u)",
+    mm_obj_dbg (self, "connected %s (call id %u, prefix %u, mtu %u, IPv6 %s)",
                 mm_port_get_device (port), mtk->cnf.call_id,
-                mtk->cnf.ipv4_prefix, mtu);
+                mtk->cnf.ipv4_prefix, mtu, address6 ? address6 : "none");
 
 out:
     if (mtk)
@@ -1392,30 +1664,96 @@ mm_broadband_bearer_mtk_soc_init (MMBroadbandBearerMtkSoc *self)
  * Our bearer knows the truth directly: priv->fd is the MIPC data-call socket and
  * it stays open exactly while the call is up (disconnect and dispose close it and
  * set it to -1).  Answer from that instead of from an AT command this firmware
- * does not implement. */
+ * does not implement.
+ *
+ * The MD can also release the call on its own: a detach, a re-attach, a SIM
+ * swap.  Nothing is reported for that on this channel, and ModemManager and
+ * NetworkManager went on showing a connection whose addresses were dead.  So
+ * every MIPC_CALL_CHECK_TICKS ticks ask the MD for the call by id: once it is
+ * released DATA_GET_CALL fails (result 0x13ffff) and keeps failing after the
+ * next attach.  The channel is then closed and the bearer reported
+ * disconnected, which lets NetworkManager tear the connection down and bring
+ * it up again.  A timeout or transport error proves nothing and is ignored. */
+static gboolean
+mipc_call_released (MMBroadbandBearerMtkSoc        *self,
+                    MMBroadbandBearerMtkSocPrivate *priv)
+{
+    /* DATA_GET_CALL_REQ (0x0205), TLV 0x0101 = u8 call id. */
+    guint8            payload[] = { 0x01, 0x01, 0x01, 0x00, 0, 0, 0, 0 };
+    g_autoptr(GBytes) request = NULL;
+    g_autoptr(GError) error = NULL;
+    MMMtkMipcFrame    frame = { 0 };
+    guint32           result = 0;
+    gboolean          released = FALSE;
+
+    payload[4] = priv->call_id;
+    request = mm_mtk_mipc_frame_build (0x0205, priv->slot, MIPC_TXID_CALL_CHECK,
+                                       payload, sizeof (payload));
+    if (!mipc_exchange (priv->fd, priv->ind_buffer, request, 0x0206, priv->slot,
+                        MIPC_TXID_CALL_CHECK, MIPC_CALL_CHECK_TIMEOUT_MS, &frame, &error)) {
+        mm_obj_dbg (self, "data call check failed: %s", error->message);
+        return FALSE;
+    }
+    if (mm_mtk_mipc_find_u32_tlv (frame.payload, MM_MTK_MIPC_TLV_RESULT, &result, NULL) &&
+        result != 0) {
+        mm_obj_msg (self, "data call %u was released by the modem (result 0x%x)",
+                    priv->call_id, result);
+        released = TRUE;
+    }
+    mm_mtk_mipc_frame_clear (&frame);
+    return released;
+}
+
+static void
+connection_status_thread (GTask        *task,
+                          gpointer      source_object,
+                          gpointer      task_data,
+                          GCancellable *cancellable)
+{
+    MMBroadbandBearerMtkSoc        *self = MM_BROADBAND_BEARER_MTK_SOC (source_object);
+    MMBroadbandBearerMtkSocPrivate *priv;
+    MMBearerConnectionStatus        status = MM_BEARER_CONNECTION_STATUS_DISCONNECTED;
+    g_autofree gchar               *ifname = NULL;
+
+    priv = mm_broadband_bearer_mtk_soc_get_instance_private (self);
+
+    g_mutex_lock (&priv->mutex);
+    if (priv->fd >= 0 && priv->ind_buffer) {
+        status = MM_BEARER_CONNECTION_STATUS_CONNECTED;
+        mipc_drain_unsolicited (priv);
+        if (++priv->monitor_ticks % MIPC_CALL_CHECK_TICKS == 0 &&
+            mipc_call_released (self, priv)) {
+            /* Same teardown as dispose(); there is no call left to deactivate. */
+            mipc_spi_stop_sources (priv);
+            if (priv->ipsec) {
+                mipc_spi_close_client (priv->fd);
+                mm_mtk_ipsec_free (priv->ipsec);
+                priv->ipsec = NULL;
+            }
+            close (priv->fd);
+            priv->fd = -1;
+            /* Nobody takes the link down on this path; left up, the ccmni
+             * would keep its old addresses until NetworkManager gets to it. */
+            ifname = g_strdup_printf ("ccmni%u", priv->interface_id);
+            link_set (ifname, FALSE);
+            status = MM_BEARER_CONNECTION_STATUS_DISCONNECTED;
+        }
+    }
+    g_mutex_unlock (&priv->mutex);
+
+    g_task_return_int (task, (gssize) status);
+}
+
 static void
 load_connection_status (MMBaseBearer        *self,
                         GAsyncReadyCallback  callback,
                         gpointer             user_data)
 {
-    MMBroadbandBearerMtkSoc        *bearer = MM_BROADBAND_BEARER_MTK_SOC (self);
-    MMBroadbandBearerMtkSocPrivate *priv;
-    MMBearerConnectionStatus        status;
-    GTask                          *task;
+    GTask *task;
 
-    priv = mm_broadband_bearer_mtk_soc_get_instance_private (bearer);
-
-    mm_obj_dbg (self, "connection status poll tick (mipc fd=%d)", priv->fd);
-
-    g_mutex_lock (&priv->mutex);
-    if (priv->fd >= 0 && priv->ind_buffer)
-        mipc_drain_unsolicited (priv);
-    status = (priv->fd >= 0) ? MM_BEARER_CONNECTION_STATUS_CONNECTED
-                             : MM_BEARER_CONNECTION_STATUS_DISCONNECTED;
-    g_mutex_unlock (&priv->mutex);
-
+    /* The check waits for the MD, so it runs in a worker like connect. */
     task = g_task_new (self, NULL, callback, user_data);
-    g_task_return_int (task, (gssize) status);
+    g_task_run_in_thread (task, connection_status_thread);
     g_object_unref (task);
 }
 
