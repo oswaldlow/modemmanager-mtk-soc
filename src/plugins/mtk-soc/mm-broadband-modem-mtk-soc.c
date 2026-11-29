@@ -20,6 +20,7 @@
 #include "mm-broadband-modem.h"
 #include "mm-broadband-modem-mtk-soc.h"
 #include "mm-iface-modem.h"
+#include "mm-iface-modem-messaging.h"
 #include "mm-iface-modem-voice.h"
 #include "mm-log-object.h"
 #include "mm-modem-helpers.h"
@@ -27,6 +28,7 @@
 #include "mm-port-serial-at.h"
 
 static void iface_modem_init (MMIfaceModemInterface *iface);
+static void iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface);
 static void iface_modem_voice_init (MMIfaceModemVoiceInterface *iface);
 static void load_signal_quality (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data);
 static guint load_signal_quality_finish (MMIfaceModem *self, GAsyncResult *res, GError **error);
@@ -36,6 +38,7 @@ G_DEFINE_TYPE_EXTENDED (MMBroadbandModemMtkSoc,
                         MM_TYPE_BROADBAND_MODEM,
                         0,
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, iface_modem_messaging_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init))
 
 typedef struct {
@@ -1667,6 +1670,112 @@ iface_modem_voice_init (MMIfaceModemVoiceInterface *iface)
     iface->call_waiting_setup_finish = modem_voice_call_waiting_setup_finish;
     iface->call_waiting_query = modem_voice_call_waiting_query;
     iface->call_waiting_query_finish = modem_voice_call_waiting_query_finish;
+}
+
+/* Wait for the SMS service before the generic SMS setup.
+ *
+ * The modem is enabled about two seconds after the SIM turns ready on a cold
+ * boot, and for some seconds after that the MD answers every SMS command with
+ * +CMS ERROR: 500.  Measured on yuechu: AT+CMGF=0, AT+CPMS="SM" and
+ * AT+CNMI=2,1,2,1,0 all failed while enabling, the same commands succeed
+ * once the MD accepts AT+CGSMS (about ten seconds after +CPIN: READY).  The
+ * generic code takes the first failure as "no PDU mode" and switches to text
+ * mode, and with the +CNMI failure no +CMT/+CMTI/+CBM indication is ever
+ * enabled: incoming SMS and cell broadcast messages (emergency alerts) are
+ * silently lost until the modem is disabled and enabled again.
+ *
+ * So probe with AT+CMGF=0 until the MD stops answering "unknown", then let
+ * the parent do its setup.  Only that error is retried, and for a bounded
+ * time, so a modem that never gets there still finishes enabling. */
+#define MTK_SOC_SMS_READY_ATTEMPTS 15
+#define MTK_SOC_SMS_READY_DELAY_S  2
+
+static MMIfaceModemMessagingInterface *iface_modem_messaging_parent;
+
+static gboolean
+modem_messaging_setup_sms_format_finish (MMIfaceModemMessaging  *self,
+                                         GAsyncResult           *res,
+                                         GError                **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+parent_setup_sms_format_ready (MMIfaceModemMessaging *self,
+                               GAsyncResult          *res,
+                               GTask                 *task)
+{
+    GError *error = NULL;
+
+    if (!iface_modem_messaging_parent->setup_sms_format_finish (self, res, &error))
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void sms_ready_probe_ready (MMBaseModem  *self,
+                                   GAsyncResult *res,
+                                   GTask        *task);
+
+static gboolean
+sms_ready_probe (GTask *task)
+{
+    mm_base_modem_at_command (MM_BASE_MODEM (g_task_get_source_object (task)),
+                              "+CMGF=0", 3, FALSE,
+                              (GAsyncReadyCallback) sms_ready_probe_ready, task);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+sms_ready_probe_ready (MMBaseModem  *self,
+                       GAsyncResult *res,
+                       GTask        *task)
+{
+    g_autoptr(GError) error = NULL;
+    guint             attempts_left;
+
+    attempts_left = GPOINTER_TO_UINT (g_task_get_task_data (task));
+    if (!mm_base_modem_at_command_finish (self, res, &error) &&
+        g_error_matches (error, MM_MESSAGE_ERROR, MM_MESSAGE_ERROR_UNKNOWN) &&
+        attempts_left > 1) {
+        mm_obj_dbg (self, "SMS service not ready yet (%u attempts left): %s",
+                    attempts_left - 1, error->message);
+        g_task_set_task_data (task, GUINT_TO_POINTER (attempts_left - 1), NULL);
+        g_timeout_add_seconds (MTK_SOC_SMS_READY_DELAY_S, (GSourceFunc) sms_ready_probe, task);
+        return;
+    }
+
+    if (error)
+        mm_obj_warn (self, "SMS service still not ready, SMS setup may fail: %s",
+                     error->message);
+    else if (attempts_left < MTK_SOC_SMS_READY_ATTEMPTS)
+        mm_obj_msg (self, "SMS service ready after %u s",
+                    (MTK_SOC_SMS_READY_ATTEMPTS - attempts_left) * MTK_SOC_SMS_READY_DELAY_S);
+    iface_modem_messaging_parent->setup_sms_format (
+        MM_IFACE_MODEM_MESSAGING (self),
+        (GAsyncReadyCallback) parent_setup_sms_format_ready, task);
+}
+
+static void
+modem_messaging_setup_sms_format (MMIfaceModemMessaging *self,
+                                  GAsyncReadyCallback    callback,
+                                  gpointer               user_data)
+{
+    GTask *task;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    g_task_set_task_data (task, GUINT_TO_POINTER (MTK_SOC_SMS_READY_ATTEMPTS), NULL);
+    sms_ready_probe (task);
+}
+
+static void
+iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface)
+{
+    iface_modem_messaging_parent = g_type_interface_peek_parent (iface);
+
+    iface->setup_sms_format = modem_messaging_setup_sms_format;
+    iface->setup_sms_format_finish = modem_messaging_setup_sms_format_finish;
 }
 
 MMBroadbandModemMtkSoc *
